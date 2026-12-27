@@ -132,6 +132,13 @@ Cento is fully offline-capable. All assets — fonts, scripts, styles — are ca
 >[!Tip]
 > Directions for the HTTP server on the [releases](https://github.com/mileallen/cento/releases) page.
 
+### Node JS server
+
+This version adds a NodeJS server to eliminate the file read/write permissions in every session. To launch Node silently (without its own window), create a new Windows shortcut:
+
+`C:\Windows\System32\conhost.exe --headless "D:\path-to\node\node.exe" "D:\path-to\cento\server.js" "--open=D:\path-to\Cento.lnk"`
+
+`Cento.lnk` at the end there is another Windows shortcut with your usual PWA address (with the `your-browser.exe --app-id=xxxxxxxxxx` in it).
 
 ---
 
