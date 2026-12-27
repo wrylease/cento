@@ -4,13 +4,14 @@
 // Bump CACHE_VERSION whenever you deploy updated files.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CACHE_VERSION = 'cento-v6';
+const CACHE_VERSION = 'cento-v11';
 
 const STATIC_ASSETS = [
     './',
     'index.html',
     'looks.css',
     'app.js',
+    'node-fs.js',
     'components.js',
     'markdown.js',
     'manifest.json',
@@ -84,6 +85,7 @@ self.addEventListener('activate', event => {
 
 // Fetch: cache-first for all requests
 self.addEventListener('fetch', event => {
+    if (new URL(event.request.url).pathname.startsWith('/api/')) return;   // file requests go straight to the server
     event.respondWith(
         caches.match(event.request).then(cachedResponse => {
             // Return cached file OR try to fetch from network

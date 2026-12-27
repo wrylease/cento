@@ -827,7 +827,7 @@ class CentoEditor extends HTMLElement {
                     const sel = cm.getSelection();
                     if (sel) cm.replaceSelection(`**${sel}**`);
                 },
-                // Ctrl+B — wrap selection as bold
+                // Ctrl+B — wrap selection as Italic
                 'Ctrl-I': () => {
                     const sel = cm.getSelection();
                     if (sel) cm.replaceSelection(`*${sel}*`);

@@ -115,7 +115,7 @@ async function idb(store, mode, run) {
 }
 
 const dbGetAllNotebooks   = ()             => idb(NOTEBOOK_STORE, 'readonly',  st => st.getAll());
-const dbAddNotebook       = (name, handle) => idb(NOTEBOOK_STORE, 'readwrite', st => st.add({ name, handle }));   // → the new id
+const dbSaveNotebook      = rec            => idb(NOTEBOOK_STORE, 'readwrite', st => st.put(rec));      // → the id
 const dbRemoveNotebook    = id             => idb(NOTEBOOK_STORE, 'readwrite', st => st.delete(id));
 const dbSetActiveNotebook = id             => idb(STATE_STORE,    'readwrite', st => st.put({ activeNotebookId: id }, 'global'));
 const dbGetAppState       = async ()       => (await idb(STATE_STORE, 'readonly', st => st.get('global'))) || {};
@@ -730,22 +730,16 @@ const App = {
                     this.applyTheme(savedTheme);
                 }
 
+                await NodeFS.detect();
                 const [stored, state] = await Promise.all([dbGetAllNotebooks(), dbGetAppState()]);
                 for (const rec of stored) {
-                    const perm = await rec.handle.queryPermission({ mode: 'readwrite' });
-                    if (perm === 'granted') {
-                        // Permission already held — mount immediately
-                        await this._mountNotebookRecord(rec);
-                    } else if (perm === 'prompt') {
-                        // Show as "needs reconnect" in the sidebar
-                        this.notebooks.push({
-                            id: rec.id, name: rec.name, handle: rec.handle,
-                            sections: [], unfiledPages: [], session: {},
-                            needsPermission: true
-                        });
-                        this.renderNotebookList();
-                    }
-                    // 'denied' → silently skip
+                    try {   // one unreachable notebook must not stop the others loading
+                        const viaNode = NodeFS.on && rec.path;
+                        const perm = viaNode ? 'granted' : rec.handle ? await rec.handle.queryPermission({ mode: 'readwrite' }) : 'prompt';
+                        if (perm === 'granted') await this._mountNotebookRecord(rec);
+                        else if (perm === 'prompt') this._addPendingNotebook(rec);
+                        // 'denied' → silently skip
+                    } catch (e) { console.warn('Cento: could not open', rec.name, e); this._addPendingNotebook(rec); }
                 }
                 // Activate the notebook that was last used
                 if (state.activeNotebookId) {
@@ -766,30 +760,45 @@ const App = {
     /** User clicks "Open Notebook" — picks a directory and adds it */
     async openNotebook() {
         try {
-            const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-            // Check if already open
+            const handle = await this._pickFolder('Open Notebook');
+            if (!handle) return;
+            // Already open? (An entry still waiting for access, or with no folder path yet, is updated instead.)
             const existing = this.notebooks.find(n => n.name === handle.name);
-            if (existing) { await this.switchToNotebook(existing.id); return; }
+            if (existing && !existing.needsPermission && (existing.path || !handle.path)) { await this.switchToNotebook(existing.id); return; }
 
-            const id = await dbAddNotebook(handle.name, handle);
-            await this._mountNotebookRecord({ id, name: handle.name, handle });
+            const rec = { name: handle.name, path: existing?.path, handle: existing?.browserHandle };
+            if (existing) rec.id = existing.id;
+            if (handle.path) rec.path = handle.path; else rec.handle = handle;
+            const id = await dbSaveNotebook(rec);
+            await this._mountNotebookRecord({ ...rec, id });
             await this.switchToNotebook(id);
         } catch (e) {
             if (e.name !== 'AbortError') this.toast('Could not open folder: ' + e.message);
         }
     },
 
+    /** Folder chosen by the user: in-app browser with Node, the system picker without. */
+    async _pickFolder(title) {
+        return await NodeFS.detect() ? this._openFolderDialog(title) : window.showDirectoryPicker({ mode: 'readwrite' });
+    },
+
+    _notebookFrom(rec, needsPermission) {
+        return {
+            id: rec.id, name: rec.name, path: rec.path, browserHandle: rec.handle,
+            handle: NodeFS.on && rec.path ? NodeFS.dir(rec.path) : rec.handle,
+            sections: [], unfiledPages: [], session: {}, needsPermission
+        };
+    },
+
+    _addPendingNotebook(rec) {
+        this.notebooks = this.notebooks.filter(n => n.id !== rec.id);   // replaces a half-loaded entry
+        this.notebooks.push(this._notebookFrom(rec, true));
+        this.renderNotebookList();
+    },
+
     /** Internal: scan a notebook record and add it to this.notebooks */
     async _mountNotebookRecord(rec) {
-        const nb = {
-            id: rec.id,
-            name: rec.name,
-            handle: rec.handle,
-            sections: [],
-            unfiledPages: [],
-            session: {},
-            needsPermission: false
-        };
+        const nb = this._notebookFrom(rec, false);
         // Remove any pending-permission placeholder with the same id
         const idx = this.notebooks.findIndex(n => n.id === rec.id);
         if (idx >= 0) this.notebooks.splice(idx, 1, nb);
@@ -844,6 +853,12 @@ const App = {
 
         // Re-request permission if needed (user must interact)
         if (nb.needsPermission) {
+            // Server may have started after the app; a Node user locates an old entry's folder once
+            if (await NodeFS.detect()) {
+                if (!nb.path) return this.openNotebook();
+                nb.handle = NodeFS.dir(nb.path);
+            }
+            if (!nb.handle) { this.toast('Start Cento from the launcher to open this notebook.'); return; }
             try {
                 const perm = await nb.handle.requestPermission({ mode: 'readwrite' });
                 if (perm !== 'granted') { this.toast('Permission denied for this notebook.'); return; }
@@ -1757,7 +1772,7 @@ const App = {
     // Context menu
     // ─────────────────────────────────────────────────────────────────────────
 
-    _showContextMenu(e, ctx) {
+_showContextMenu(e, ctx) {
         e.preventDefault();
         const menu = $('context-menu');
         menu.querySelectorAll('.ctx-editor-item, .ctx-sep').forEach(el => el.remove());
@@ -1765,6 +1780,7 @@ const App = {
         const showMove = on => { const m = $('ctx-move'); if (m) m.style.display = on ? '' : 'none'; };
         $('ctx-add-subsection').style.display = ctx.kind === 'tab' && ctx.tab.level === 'section' ? '' : 'none';
         $('ctx-pin').style.display = ctx.kind === 'node' ? '' : 'none';
+        
         if (ctx.kind === 'node') {
             this._ctxNode = ctx.node;
             this._ctxTab  = null;
@@ -1791,24 +1807,42 @@ const App = {
                 ? (window.getSelection()?.toString().length ?? 0) > 0
                 : (editorEl?.getActiveCm()?.getSelection().length ?? 0) > 0;
 
-            const items = isPreview
-                ? [{ action: 'cento-link', label: 'Get Cento link', needsSel: false },
-                   { sep: true },
-                   { action: 'copy', label: 'Copy', needsSel: true }]
-                : [{ action: 'cento-link', label: 'Get Cento link', needsSel: false },
-                   { sep: true },
-                   { action: 'copy',       label: 'Copy',        needsSel: true  },
-                   { action: 'cut',        label: 'Cut',         needsSel: true  },
-                   { action: 'paste',      label: 'Paste',       needsSel: false },
-                   { sep: true },
-                   { action: 'bold',       label: 'Bold',        needsSel: true  },
-                   { action: 'italic',     label: 'Italic',      needsSel: true  },
-                   { action: 'highlight',  label: 'Highlight',   needsSel: true  },
-                   { action: 'superscript',label: 'Superscript', needsSel: true  },
-                   { action: 'subscript',  label: 'Subscript',   needsSel: true  },
-                   { sep: true },
-                   { action: 'blockquote', label: 'Block Quote', needsSel: true  },
-                   { action: 'codeblock',  label: 'Code Block',  needsSel: true  }];
+            // Check if the right-click target is an <a> element or within one
+            const targetEl = e.target?.closest ? e.target.closest('a') : null;
+            const isHyperlink = isPreview && targetEl && targetEl.href;
+            
+            // Cache the URL on the instance if it's a hyperlink so we can use it during action handling
+            this._ctxHyperlinkUrl = isHyperlink ? targetEl.href : null;
+
+            let items = [];
+            if (isPreview) {
+                if (isHyperlink) {
+                    items.push({ action: 'copy-link-address', label: 'Copy Link Address', needsSel: false });
+                    items.push({ sep: true });
+                }
+                items.push(
+                    { action: 'cento-link', label: 'Get Cento link', needsSel: false },
+                    { sep: true },
+                    { action: 'copy', label: 'Copy', needsSel: true }
+                );
+            } else {
+                items = [
+                    { action: 'cento-link', label: 'Get Cento link', needsSel: false },
+                    { sep: true },
+                    { action: 'copy',        label: 'Copy',        needsSel: true  },
+                    { action: 'cut',         label: 'Cut',         needsSel: true  },
+                    { action: 'paste',       label: 'Paste',       needsSel: false },
+                    { sep: true },
+                    { action: 'bold',        label: 'Bold',        needsSel: true  },
+                    { action: 'italic',      label: 'Italic',      needsSel: true  },
+                    { action: 'highlight',   label: 'Highlight',   needsSel: true  },
+                    { action: 'superscript', label: 'Superscript', needsSel: true  },
+                    { action: 'subscript',   label: 'Subscript',   needsSel: true  },
+                    { sep: true },
+                    { action: 'blockquote',  label: 'Block Quote', needsSel: true  },
+                    { action: 'codeblock',   label: 'Code Block',  needsSel: true  }
+                ];
+            }
 
             items.forEach(item => {
                 if (item.sep) {
@@ -1835,8 +1869,8 @@ const App = {
         // or a regular MouseEvent that has them directly.
         const mx = e.clientX ?? e.detail?.x ?? 0;
         const my = e.clientY ?? e.detail?.y ?? 0;
-        menu.style.left = Math.min(mx, window.innerWidth  - mw - 8) + 'px';
-        menu.style.top  = Math.min(my, window.innerHeight - mh - 8) + 'px';
+        menu.style.left = Math.min(mx, window.innerWidth  - mw - 8) + 'px';
+        menu.style.top  = Math.min(my, window.innerHeight - mh - 8) + 'px';
     },
 
     _hideContextMenu() {
@@ -1857,10 +1891,16 @@ const App = {
             navigator.clipboard.writeText(link).catch(() => {});
             this.toast('Cento link copied.');
         };
+        const getHypLink = () => {
+            navigator.clipboard.writeText(this._ctxHyperlinkUrl).catch(() => {});
+            this.toast('Link URL copied.');
+            this._ctxHyperlinkUrl = null;
+        };
 
         if (this.editorMode === 'preview') {
             if (action === 'copy') { const sel = window.getSelection()?.toString(); if (sel) copyText(sel); }
             if (action === 'cento-link') getClink();
+            if (action === 'copy-link-address' && this._ctxHyperlinkUrl ) getHypLink();
             return;
         }
 
@@ -2612,7 +2652,8 @@ const App = {
      *  into a notebook: a single unfiled page, "page-1", plus its .cento-notebook.json. */
     async newNotebook() {
         try {
-            const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+            const handle = await this._pickFolder('New Notebook');
+            if (!handle) return;
 
             for await (const _entry of handle.entries()) {
                 this.toast(`"${handle.name}" isn't empty. To use an existing folder as a notebook, choose Open Notebook instead.`, 6000);
@@ -2627,8 +2668,9 @@ const App = {
             const pageFh   = await handle.getFileHandle(pageName, { create: true });
             await writeFile(pageFh, '');
 
-            const id = await dbAddNotebook(handle.name, handle);
-            await this._mountNotebookRecord({ id, name: handle.name, handle });
+            const rec = handle.path ? { name: handle.name, path: handle.path } : { name: handle.name, handle };
+            const id = await dbSaveNotebook(rec);
+            await this._mountNotebookRecord({ ...rec, id });
             await this.switchToNotebook(id);        // no saved page yet, so this only selects the "Unfiled" tab...
             await this.openPage(pageName, pageFh);  // ...and we open page-1 ourselves
             await this.saveNotebookSession(id);     // write .cento-notebook.json now rather than after the debounce
@@ -2861,10 +2903,97 @@ const App = {
         $('btn-move-cancel')?.addEventListener('click', close);
         dialog.addEventListener('click', e => { if (e.target === dialog) close(); });
         $('btn-move-confirm')?.addEventListener('click', () => {
-            const node = this._moveNode, dest = this._moveDest;
-            close();
-            if (node && dest) this.movePage(node, dest);
+            dialog.close('ok');
         });
+    },
+
+    /** Show the shared tree dialog; resolves true if confirmed. */
+    _showTreeDialog(title, confirmLabel, hint, askName) {
+        const dialog = $('move-dialog');
+        dialog.querySelector('.settings-title').textContent = title;
+        $('move-page-name').textContent = hint;
+        $('btn-move-confirm').textContent = confirmLabel;
+        $('btn-move-confirm').disabled = true;
+        $('tree-new-name').value = '';
+        $('tree-new-name').hidden = !askName;
+        $('move-tree').innerHTML = '';
+        dialog.returnValue = '';
+        dialog.showModal();
+        return new Promise(res => dialog.addEventListener('close', () => res(dialog.returnValue === 'ok'), { once: true }));
+    },
+
+    /** One selectable row of the tree, used by Move and by the folder browser. */
+    _treeRow(name, depth, { collapsible = false, why = '', onSelect, onToggle } = {}) {
+        const row = document.createElement('div');
+        row.className = 'move-row';
+        row.style.paddingLeft = (10 + depth * 18) + 'px';
+        const chev = document.createElement('span');
+        chev.className = 'move-chev' + (collapsible ? '' : ' leaf');
+        const label = document.createElement('span');
+        label.className = 'move-label';
+        label.textContent = name;
+        row.append(chev, label);
+        if (why) {
+            row.classList.add('move-disabled');
+            row.title = why;
+        } else {
+            row.addEventListener('click', () => {
+                $('move-tree').querySelectorAll('.move-row.selected').forEach(r => r.classList.remove('selected'));
+                row.classList.add('selected');
+                $('btn-move-confirm').disabled = false;
+                onSelect();
+            });
+        }
+        if (collapsible) chev.addEventListener('click', e => {
+            e.stopPropagation();
+            row.parentElement.classList.toggle('collapsed');
+            onToggle?.();
+        });
+        return row;
+    },
+
+    /** Node mode's folder picker. Subfolders load when first expanded. → folder handle or null */
+    async _openFolderDialog(title) {
+        let chosen = null;
+        const opening = title === 'Open Notebook';   // Open takes a pasted path; New takes a folder name
+        const done = this._showTreeDialog(title, 'Select', opening
+            ? 'Choose a folder, or paste its full path below.'
+            : 'Choose a folder, or name a new one to create inside it.', true);
+        const input = $('tree-new-name'), confirm = $('btn-move-confirm');
+        input.placeholder = opening ? 'Full folder path' : 'New folder name (optional)';
+        input.oninput = opening ? () => { confirm.disabled = !(input.value.trim() || chosen); } : null;
+        input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); confirm.click(); } };
+        const fill = async (box, dir, depth) => {
+            let list = [];
+            try { list = await (await NodeFS.call('browse', { p: dir })).json(); }
+            catch { this.toast('That folder can\u2019t be read.'); }
+            for (const f of list) {
+                const group = document.createElement('div');
+                const kids  = document.createElement('div');
+                group.className = 'move-group collapsed';
+                kids.className  = 'move-children';
+                let loaded = false;
+                group.append(this._treeRow(f.name, depth, {
+                    collapsible: true,
+                    onSelect: () => { chosen = f.path; if (opening) input.value = ''; },   // last choice wins
+                    onToggle: () => { if (!loaded) { loaded = true; fill(kids, f.path, depth + 1); } },
+                }), kids);
+                box.appendChild(group);
+            }
+        };
+        fill($('move-tree'), '', 0);
+        if (!await done) return null;
+        const text   = input.value.trim().replace(/^"(.*)"$/, '$1');   // Explorer's "Copy as path" adds quotes
+        const folder = opening && text ? text : chosen;
+        const name   = opening ? '' : text;
+        if (!folder) return null;
+        try {
+            const { path } = await (await NodeFS.call('add', { p: folder, ...(name && { name }) })).json();
+            return NodeFS.dir(path);
+        } catch {
+            this.toast('Couldn\u2019t open that folder. Check the full path.');
+            return null;
+        }
     },
 
     /** Show the destination tree: Unfiled, then each section with its sub-sections. */
@@ -2872,42 +3001,16 @@ const App = {
         const nb     = this.activeNotebook;
         const dialog = $('move-dialog');
         if (!nb || !node?.handle || !dialog) return;
-        const tree    = $('move-tree');
-        const confirm = $('btn-move-confirm');
-
+        const tree = $('move-tree');
         const here = parentPath(node.path);
+        let target = null;
+        const done = this._showTreeDialog('Move to Section', 'Move', `Move \u201C${node.title}\u201D to:`, false);
 
-        this._moveNode = node; this._moveDest = null; confirm.disabled = true;
-        $('move-page-name').textContent = `Move \u201C${node.title}\u201D to:`;
-        tree.innerHTML = '';
-
-        const makeRow = (dest, depth, collapsible) => {
-            const row = document.createElement('div');
-            row.className = 'move-row';
-            row.style.paddingLeft = (10 + depth * 18) + 'px';
-            const chev = document.createElement('span');
-            chev.className = 'move-chev' + (collapsible ? '' : ' leaf');
-            const label = document.createElement('span');
-            label.className = 'move-label';
-            label.textContent = dest.name;
-            row.append(chev, label);
-
-            let why = '';
-            if (dest.path === here) why = 'The page is already here';
-            if (why) {
-                row.classList.add('move-disabled');
-                row.title = why;
-            } else {
-                row.addEventListener('click', () => {
-                    tree.querySelectorAll('.move-row.selected').forEach(r => r.classList.remove('selected'));
-                    row.classList.add('selected');
-                    this._moveDest = dest;
-                    confirm.disabled = false;
-                });
-            }
-            if (collapsible) chev.addEventListener('click', e => { e.stopPropagation(); row.parentElement.classList.toggle('collapsed'); });
-            return row;
-        };
+        const makeRow = (dest, depth, collapsible) => this._treeRow(dest.name, depth, {
+            collapsible,
+            why: dest.path === here ? 'The page is already here' : '',
+            onSelect: () => { target = dest; },
+        });
 
         tree.appendChild(makeRow({ name: 'Unfiled', label: 'Unfiled', path: '', handle: nb.handle, section: 'Unfiled', sub: null }, 0, false));
         for (const sec of nb.sections) {
@@ -2924,7 +3027,7 @@ const App = {
             }
             tree.appendChild(group);
         }
-        dialog.showModal();
+        if (await done && target) this.movePage(node, target);
     },
 
     async movePage(node, dest) {

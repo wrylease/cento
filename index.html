@@ -16,6 +16,7 @@
         <script src="./markdown.js"></script>
         <!-- app.js must load before components.js: it defines rebuildDecorations
              and the App object that components.js uses. -->
+        <script src="./node-fs.js"></script>
         <script src="./app.js"></script>
         <script src="./components.js"></script>
         <link rel="manifest" href="./manifest.json"/>
@@ -396,6 +397,7 @@
             <div class="move-body">
                 <div class="move-hint" id="move-page-name"></div>
                 <div class="move-tree" id="move-tree" role="tree"></div>
+                <input type="text" id="tree-new-name" placeholder="New folder name (optional)" autocomplete="off" hidden>
             </div>
             <div class="settings-footer">
                 <button id="btn-move-cancel" class="settings-btn-secondary">Cancel</button>
