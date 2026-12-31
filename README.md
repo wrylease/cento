@@ -207,7 +207,7 @@ Serve the Cento folder with any local web server and open it in a Chromium-based
 python -m http.server 2010 --bind 127.0.0.1
 ```
 
->[!Tip]
+> [!Tip]
 > Further directions for the Python HTTP server on the page for a [previous release](https://github.com/wrylease/cento/releases/tag/v-3.5).
 
 
