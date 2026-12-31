@@ -185,7 +185,7 @@ function mdInline(s, fn) {
             // characters are refused outright: browsers silently drop tabs/newlines inside a URL,
             // so "java<tab>script:…" would otherwise slip past the scheme test as a "relative" path.
             const ok = url !== "" && !/[\x00-\x1f\x7f]/.test(url) && (
-                /^(?:https?|zotero|obsidian):\/\/\S+$/i.test(url) ||
+                /^(?:https?|zotero|obsidian|cento):\/\/\S+$/i.test(url) ||
                 !/^[a-z][a-z0-9+.-]*:/i.test(url)
             );
             if (!ok) return whole;

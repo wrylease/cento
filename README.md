@@ -82,7 +82,7 @@ To add a column: click the `+` column button in the toolbar (splits at the curso
 
 - **Back / Forward** buttons in the toolbar for in-session navigation history
 - `[[Wikilinks]]` navigate between pages in the active notebook. Type `[[` and the first letter of a title to autocomplete the link.
-- **Cento links** — right-click in the editor to copy a `web+cento://` deep link to the current page. Clicking the link from any other app focuses Cento and opens that page directly.
+- **Cento links** — right-click in the editor to copy a `web+cento://` deep link to the current page. Clicking the link from any other app focuses Cento and opens that page directly. (This requires the '[Recommended](#recommended)' installation.)
 - As in the screenshot above, links are color coded by type. Outgoing web links are blue. Wikilinks are green. Zotero citation links are styled in Zotero's brand colour[^*] (For security, Obsidian is only other app for which protocol links are treated as links that launch the app.)
 
 ### Search
@@ -93,7 +93,7 @@ Full-text search across all pages in the active notebook, with inline context sn
 
 An improvement over both OneNote and Obsidian. A panel at the bottom of the left sidebar for individually opened `.md` files from outside any notebook — useful for external reference files,  READMEs, quick drafts, or anything you want open without it being part of a notebook. Entries can be dismissed with an inline × button. The Drawer is ephemeral and is not persisted between sessions.
 
-When Cento is installed as a PWA, it registers as a handler for `.md` files on Windows, so double-clicking any markdown file in Explorer opens it directly in the Drawer without disturbing your active notebook.
+When Cento is installed as '[Recommended](#recommended)' below, it registers as a handler for `.md` files on Windows, so double-clicking any markdown file in Explorer opens it directly in the Drawer without disturbing your active notebook.
 
 ### Session
 
@@ -121,23 +121,106 @@ Each notebook stores its own session file (`.cento-notebook.json`) in its root f
 
 Visit [Cento](https://mileallen.github.io/cento) online or, get a copy of this repo from the [releases](https://github.com/mileallen/cento/releases) page, open `index.html` in a (Chrome-based) browser, and bookmark the page. Cento is not compatible with Firefox. The app runs entirely in the browser — no online server, no account, no dependencies. All note-taking features work this way but for a more native app experience...
 
-### Recommended (PWA — native app features)
+### Recommended
 
-Visit [Cento](https://mileallen.github.io/cento) online or serve the files via a [local HTTP server](https://docs.python.org/3/library/http.server.html#module-http.server) (see Tip below) in Chrome or Edge and click **Install app** in the address bar (or right-click the tab). 
+To get all the native app features mentioned above, visit [Cento](https://mileallen.github.io/cento) online in Chrome or Edge and click **Install app** in the address bar (or right-click the tab). You will get a new shortcut in the Start menu. This way, Cento works as a standalone app that uses that browser for rendering. Cento is fully offline-capable. All assets — fonts, scripts, styles — are cached by the service worker on first load. It launches and runs without a network connection. To have Cento work entirely independent of any browsers, you could run it via Node JS...
 
-Once installed, Cento appears in the Start Menu and taskbar, launches without a browser window, and registers as the default handler for `.md` files. (See 'Drawer' above.)
 
-Cento is fully offline-capable. All assets — fonts, scripts, styles — are cached by the service worker on first load. It launches and runs without a network connection.
+<details>
+<summary><h3>Cento desktop mode for Windows (Node + WebView)</h3></summary>
+
+
+With Node.js, Cento runs in its own window and reads and writes your notes without pesky browser permission prompts. It can also open `.md` files on double-click and follow `cento://` links. (Node is optional. Without it, Cento still works in a Chromium-based browser using the system folder picker.)
+
+### Requirements
+
+- Windows 10 (1809 or later) or Windows 11
+- The [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (already present on most PCs)
+- A current LTS version of [Node.js](https://nodejs.org/). The **portable (.zip)** build, unzipped to a folder the current user can write to, is recommended.
+
+In the commands below, replace `D:\node` with your Node folder and `D:\Cento` with your Cento folder.
+
+### 1. Download Cento
+
+Unzip the release into a permanent folder. If you move it later, repeat step 3.
+
+### 2. Install WebView
+
+```bat
+"D:\node\npm.cmd" install -g --prefix "D:\node" @webviewjs/webview
+```
+
+Keep the `--prefix` part. Cento looks for the module in `node_modules` next to `node.exe`.
+
+### 3. Register Cento with Windows
+
+```bat
+"D:\node\node.exe" "D:\Cento\server.js" --register
+```
+
+This adds the `cento://` protocol and offers Cento as a program for `.md` files, for your Windows account only.
+
+To make it the default, right-click a `.md` file, choose **Open with → Choose another app**, pick **Cento** and select **Always**. It may be listed as *Console Window Host*.
+
+### 4. Create a shortcut
+
+Right-click the Desktop, choose **New → Shortcut**, and enter this as one line:
+
+```bat
+C:\Windows\System32\conhost.exe --headless "D:\node\node.exe" "D:\Cento\server.js"
+```
+
+Name it **Cento**. You can change its icon in **Properties** and pin it to the Taskbar.
+
+
+### Good to know
+
+- Desktop mode uses port **2010**. Don't run another server on that port at the same time.
+- The server accepts connections from your own computer only.
+- Your saved folder paths are kept in `cento-roots.json` in the Cento folder.
+- Settings are stored by WebView2, typically in `node.exe.WebView2` next to `node.exe`.
+- After updating Cento, launch it, close it and launch it again to load the new version.
+
+### Troubleshooting
+
+**Nothing appears:** end any `node.exe` process in Task Manager, then run this to see the error:
+
+```bat
+"D:\node\node.exe" "D:\Cento\server.js"
+```
+
+### Uninstall
+
+```bat
+"D:\node\node.exe" "D:\Cento\server.js" --unregister
+"D:\node\npm.cmd" uninstall -g --prefix "D:\node" @webviewjs/webview
+```
+
+Then delete the shortcut and the Cento folder. Your notes stay where they are.
+
+### Without Node
+
+Serve the Cento folder with any local web server and open it in a Chromium-based browser. For example, with [Python](https://docs.python.org/3/library/http.server.html#module-http.server) (see Tip below)
+:
+
+```bat
+python -m http.server 2010 --bind 127.0.0.1
+```
 
 >[!Tip]
-> Directions for the HTTP server on the [releases](https://github.com/mileallen/cento/releases) page.
+> Further directions for the Python HTTP server on the page for a [previous release](https://github.com/wrylease/cento/releases/tag/v-3.5).
+
+
+</details>
+
+
 
 
 ---
 
 ## Stack
 
-Vanilla JavaScript, Web Components (custom elements with Shadow DOM), [CodeMirror 5](https://codemirror.net/5/), [KaTeX](https://katex.org), [Highlight.js](https://highlightjs.org), IndexedDB for notebook persistence, File System Access API, no framework, no build step.
+Vanilla JavaScript, Web Components (custom elements with Shadow DOM), [CodeMirror 5](https://codemirror.net/5/), [KaTeX](https://katex.org), [Highlight.js](https://highlightjs.org), IndexedDB for notebook persistence, File System Access API or Node JS (optional), no framework, no build step.
 
 ---
 

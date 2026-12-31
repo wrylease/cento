@@ -115,15 +115,44 @@ async function idb(store, mode, run) {
 }
 
 const dbGetAllNotebooks   = ()             => idb(NOTEBOOK_STORE, 'readonly',  st => st.getAll());
-const dbAddNotebook       = (name, handle) => idb(NOTEBOOK_STORE, 'readwrite', st => st.add({ name, handle }));   // → the new id
+const dbSaveNotebook      = rec            => idb(NOTEBOOK_STORE, 'readwrite', st => st.put(rec));      // → the id
 const dbRemoveNotebook    = id             => idb(NOTEBOOK_STORE, 'readwrite', st => st.delete(id));
 const dbSetActiveNotebook = id             => idb(STATE_STORE,    'readwrite', st => st.put({ activeNotebookId: id }, 'global'));
 const dbGetAppState       = async ()       => (await idb(STATE_STORE, 'readonly', st => st.get('global'))) || {};
 
-/** The active theme ('dark' | 'cream') lives under its own key, separate from 'global',
- *  so a future change to the global state object can't clobber it. */
-const dbSetTheme          = theme          => idb(STATE_STORE,    'readwrite', st => st.put(theme, 'theme'));
-const dbGetTheme          = async ()       => (await idb(STATE_STORE, 'readonly', st => st.get('theme'))) || null;
+/** Interface settings, when running without the Node server. */
+const dbSetUI             = ui             => idb(STATE_STORE,    'readwrite', st => st.put(ui, 'ui'));
+const dbGetUI             = ()             => idb(STATE_STORE,    'readonly',  st => st.get('ui'));
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Store  — interface settings and the open notebooks: cento-settings.json with the Node
+// server, IndexedDB without it (folder handles can only be kept there). Chosen at start-up.
+// ─────────────────────────────────────────────────────────────────────────────
+const Store = {
+    file: false,
+    async _get() { return (await NodeFS.call('settings')).json(); },
+    _put(data)   { return NodeFS.call('settings', {}, { method: 'PUT', body: JSON.stringify(data) }); },
+
+    /** → { notebooks, lastNotebook, ui } */
+    async load() {
+        this.file = await NodeFS.detect();
+        if (!this.file) {
+            const [notebooks, state, ui] = await Promise.all([dbGetAllNotebooks(), dbGetAppState(), dbGetUI()]);
+            return { notebooks, lastNotebook: state.activeNotebookId, ui };
+        }
+        return this._get();
+    },
+
+    /** Add or update a notebook → its id. */
+    async saveNotebook(rec) {
+        if (!this.file) return dbSaveNotebook(rec);
+        const params = { name: rec.name, ...(rec.id && { id: rec.id }), ...(rec.path && { p: rec.path }) };
+        return (await (await NodeFS.call('notebook', params, { method: 'POST' })).json()).id;
+    },
+    removeNotebook(id) { return this.file ? NodeFS.call('forget', { id }, { method: 'POST' }) : dbRemoveNotebook(id); },
+    setLast(id)        { return this.file ? this._put({ lastNotebook: id }) : dbSetActiveNotebook(id); },
+    saveUI(ui)         { return this.file ? this._put({ ui }) : dbSetUI(ui); },
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // File system helpers
@@ -419,7 +448,7 @@ const App = {
     searchRan:        false,
     saveStatus:       '',
     activeTheme:      'dark',  // 'dark' | 'cream' — applied as data-theme on <html>
-    typography:       structuredClone(TYPOGRAPHY_DEFAULTS), // current notebook's font settings
+    typography:       structuredClone(TYPOGRAPHY_DEFAULTS), // font settings, shared by all notebooks
 
     // ── Internals ──────────────────────────────────────────────────────────────
     _sessionTimers:   {},   // one debounce timer per notebook id
@@ -463,6 +492,43 @@ const App = {
     _showEditor(on) {
         $('editor').style.display  = on ? '' : 'none';
         $('welcome').style.display = on ? 'none' : '';
+    },
+
+    /** Apply stored interface settings; anything missing or unknown keeps its current value. */
+    _applySettings(s) {
+        if (!s) return;
+        if (s.theme) this.applyTheme(s.theme);
+        for (const key of ['sidebarWidth', 'pageListWidth', 'rightSidebarWidth']) if (s[key]) this[key] = s[key];
+        if (s.rightVisible !== undefined) this.rightVisible = s.rightVisible;
+        if (s.rightView === 'outline' || s.rightView === 'backlinks') this.rightView = s.rightView;
+        // Fall back to the defaults for any font role not stored
+        if (s.typography) this.typography = Object.fromEntries(Object.entries(TYPOGRAPHY_DEFAULTS)
+            .map(([role, defaults]) => [role, { ...defaults, ...(s.typography[role] || {}) }]));
+        this._applyTypography();
+        this._applyWidths();
+    },
+
+    saveSettings() {
+        const { activeTheme: theme, sidebarWidth, pageListWidth, rightSidebarWidth, rightVisible, rightView, typography } = this;
+        let ui = { theme, sidebarWidth, pageListWidth, rightSidebarWidth, rightVisible, rightView, typography };
+        return Store.saveUI(ui).catch(e => console.warn('Cento: could not save settings', e));
+    },
+
+
+    /** Nothing to show: forget the open page and bring up the welcome screen. */
+    _clearPage() {
+        this.activePage = this.activePageHandle = this._pageNotebookId = null;
+        this.activePageDirty = this.activeIsDrawer = false;
+        this._showEditor(false);
+    },
+
+    /** Call before the screen changes: write unsaved edits, and the notebook's session while it still matches. */
+    async _leavePage() {
+        await this._flushActivePage();
+        const id = this.activeNotebookId;
+        if (!id) return;
+        clearTimeout(this._sessionTimers[id]);
+        await this.saveNotebookSession(id);   // also snapshots scroll / cursor
     },
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -722,40 +788,33 @@ const App = {
         // ── Restore notebooks from IndexedDB ──────────────────────────────────
         (async () => {
             try {
-                // Restore the saved theme as early as possible so the first
-                // paint isn't a flash of the default dark theme when the user
-                // had previously chosen cream.
-                const savedTheme = await dbGetTheme();
-                if (savedTheme && THEMES.includes(savedTheme) && savedTheme !== this.activeTheme) {
-                    this.applyTheme(savedTheme);
-                }
-
-                const [stored, state] = await Promise.all([dbGetAllNotebooks(), dbGetAppState()]);
-                for (const rec of stored) {
-                    const perm = await rec.handle.queryPermission({ mode: 'readwrite' });
-                    if (perm === 'granted') {
-                        // Permission already held — mount immediately
-                        await this._mountNotebookRecord(rec);
-                    } else if (perm === 'prompt') {
-                        // Show as "needs reconnect" in the sidebar
-                        this.notebooks.push({
-                            id: rec.id, name: rec.name, handle: rec.handle,
-                            sections: [], unfiledPages: [], session: {},
-                            needsPermission: true
-                        });
-                        this.renderNotebookList();
-                    }
-                    // 'denied' → silently skip
+                const saved = await Store.load();
+                this._applySettings(saved.ui);   // before the notebooks, so the theme doesn't flash
+                for (const rec of saved.notebooks || []) {
+                    try {   // one unreachable notebook must not stop the others loading
+                        const viaNode = NodeFS.on && rec.path;
+                        const perm = viaNode ? 'granted' : rec.handle ? await rec.handle.queryPermission({ mode: 'readwrite' }) : 'prompt';
+                        if (perm === 'granted') await this._mountNotebookRecord(rec);
+                        else if (perm === 'prompt') this._addPendingNotebook(rec);
+                        // 'denied' → silently skip
+                    } catch (e) { console.warn('Cento: could not open', rec.name, e); this._addPendingNotebook(rec); }
                 }
                 // Activate the notebook that was last used
-                if (state.activeNotebookId) {
-                    const nb = this.notebooks.find(n => n.id === state.activeNotebookId && !n.needsPermission);
+                if (saved.lastNotebook) {
+                    const nb = this.notebooks.find(n => n.id === saved.lastNotebook && !n.needsPermission);
                     if (nb) await this.switchToNotebook(nb.id);
                 } else if (this.notebooks.length) {
                     const ready = this.notebooks.find(n => !n.needsPermission);
                     if (ready) await this.switchToNotebook(ready.id);
                 }
             } catch (e) { console.warn('Cento: IDB restore error', e); }
+
+            NodeFS.listen(async ({ file, link }) => {
+                try {
+                    if (link) return await this.handleLinkClick({ href: link });
+                    await this._openLaunchFile(NodeFS.file(file, file.split('\\').pop()));
+                } catch (e) { console.warn('Cento: could not open', file || link, e); this.toast('Couldn\u2019t open that.'); }
+            });
         })();
     },
 
@@ -766,30 +825,45 @@ const App = {
     /** User clicks "Open Notebook" — picks a directory and adds it */
     async openNotebook() {
         try {
-            const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-            // Check if already open
+            const handle = await this._pickFolder('Open Notebook');
+            if (!handle) return;
+            // Already open? (An entry still waiting for access, or with no folder path yet, is updated instead.)
             const existing = this.notebooks.find(n => n.name === handle.name);
-            if (existing) { await this.switchToNotebook(existing.id); return; }
+            if (existing && !existing.needsPermission && (existing.path || !handle.path)) { await this.switchToNotebook(existing.id); return; }
 
-            const id = await dbAddNotebook(handle.name, handle);
-            await this._mountNotebookRecord({ id, name: handle.name, handle });
+            const rec = { name: handle.name, path: existing?.path, handle: existing?.browserHandle };
+            if (existing) rec.id = existing.id;
+            if (handle.path) rec.path = handle.path; else rec.handle = handle;
+            const id = await Store.saveNotebook(rec);
+            await this._mountNotebookRecord({ ...rec, id });
             await this.switchToNotebook(id);
         } catch (e) {
             if (e.name !== 'AbortError') this.toast('Could not open folder: ' + e.message);
         }
     },
 
+    /** Folder chosen by the user: in-app browser with Node, the system picker without. */
+    async _pickFolder(title) {
+        return await NodeFS.detect() ? this._openFolderDialog(title) : window.showDirectoryPicker({ mode: 'readwrite' });
+    },
+
+    _notebookFrom(rec, needsPermission) {
+        return {
+            id: rec.id, name: rec.name, path: rec.path, browserHandle: rec.handle,
+            handle: NodeFS.on && rec.path ? NodeFS.dir(rec.path) : rec.handle,
+            sections: [], unfiledPages: [], session: {}, needsPermission
+        };
+    },
+
+    _addPendingNotebook(rec) {
+        this.notebooks = this.notebooks.filter(n => n.id !== rec.id);   // replaces a half-loaded entry
+        this.notebooks.push(this._notebookFrom(rec, true));
+        this.renderNotebookList();
+    },
+
     /** Internal: scan a notebook record and add it to this.notebooks */
     async _mountNotebookRecord(rec) {
-        const nb = {
-            id: rec.id,
-            name: rec.name,
-            handle: rec.handle,
-            sections: [],
-            unfiledPages: [],
-            session: {},
-            needsPermission: false
-        };
+        const nb = this._notebookFrom(rec, false);
         // Remove any pending-permission placeholder with the same id
         const idx = this.notebooks.findIndex(n => n.id === rec.id);
         if (idx >= 0) this.notebooks.splice(idx, 1, nb);
@@ -806,18 +880,18 @@ const App = {
         if (!nb) return;
         if (!await this._confirm(`Close notebook "${nb.name}"?`)) return;
 
-        await dbRemoveNotebook(id);
+        // Write what is still pending while the server still allows this folder
+        if (this.activeNotebookId === id) await this._leavePage();
+        if (nb._linkTimer) { clearTimeout(nb._linkTimer); await this._saveLinkIndex(nb); }
+        await Store.removeNotebook(id);
         this.notebooks = this.notebooks.filter(n => n.id !== id);
+        this._dropHistory(nb, '');   // Back/Forward must not return to a closed notebook
 
         if (this.activeNotebookId === id) {
             this.activeNotebookId = null;
             this.activeSection    = null;
             this.activeSubsection = null;
-            this.activePage       = null;
-            this.activePageHandle = null;
-            this.activeIsDrawer   = false;
-            // Clear the editor and show the welcome screen
-            this._showEditor(false);
+            this._clearPage();
             $('section-tabs-el').style.display = 'none';
             $('subsection-tabs-el').style.display = 'none';
             $('page-list-panel').style.display = 'none';
@@ -838,12 +912,16 @@ const App = {
         const nb = this.notebooks.find(n => n.id === id);
         if (!nb) return;
 
-        // Save the page being left while its notebook is still the active one
-        await this._flushActivePage();
-        this._snapshotPage();
+        await this._leavePage();
 
         // Re-request permission if needed (user must interact)
         if (nb.needsPermission) {
+            // Server may have started after the app; a Node user locates an old entry's folder once
+            if (await NodeFS.detect()) {
+                if (!nb.path) return this.openNotebook();
+                nb.handle = NodeFS.dir(nb.path);
+            }
+            if (!nb.handle) { this.toast('Start Cento from the launcher to open this notebook.'); return; }
             try {
                 const perm = await nb.handle.requestPermission({ mode: 'readwrite' });
                 if (perm !== 'granted') { this.toast('Permission denied for this notebook.'); return; }
@@ -855,7 +933,7 @@ const App = {
 
         this.activeNotebookId = id;
         this.activeIsDrawer   = false;   // switching to a notebook always exits Drawer view
-        await dbSetActiveNotebook(id);
+        await Store.setLast(id).catch(e => console.warn('Cento: could not save the last notebook', e));
 
         this.renderNotebookList();
         this.renderSectionTabs(id);
@@ -872,19 +950,24 @@ const App = {
             // Resolve the active sub-section for this section (last-active from
             // session, else first sub-section, else null when no sub-sections).
             this.activeSubsection = this._resolveActiveSubsection(nb, section);
+            this._ensureValidActiveSection(nb);   // the saved section may be gone from disk
             this.renderSectionTabs(id);   // re-render to reflect active section
             this.renderSubsectionTabs(id); // show/hide sub-section row + highlight
-            this.renderPageList(section, this.activeSubsection);
+            this.renderPageList(this.activeSection, this.activeSubsection);
         } else {
-            this.activeSubsection = null;
+            this.activeSection = this.activeSubsection = null;
+            this.renderPageList(null, null);
         }
 
-        if (restorePage && s.activePage) {
-            const node = this._findPageByPath(nb, s.activePage);
-            if (node?.handle) {
-                const colData = s.pageStates?.[s.activePage]?.columns || [];
-                await this.openPage(s.activePage, node.handle, colData);
-            }
+        if (!restorePage) return;
+        // The last page; failing that, this section's last or first one
+        const node = s.activePage && this._findPageByPath(nb, s.activePage);
+        if (node?.handle) await this.openPage(s.activePage, node.handle, s.pageStates?.[s.activePage]?.columns || []);
+        else if (section) await this._openDefaultPageForSection(this.activeSection);
+        // Still nothing of this notebook's on screen: don't leave another file in the editor
+        if (this.activeNotebookId === id && this._pageNotebookId !== id) {
+            this._clearPage();
+            this._renderToolbar();
         }
     },
 
@@ -959,8 +1042,7 @@ const App = {
 
     async openPage(pagePath, handle, columnsData = []) {
         if (!handle) return;
-        await this._flushActivePage();   // unsaved edits to the page being left must not be lost
-        this._snapshotPage();            // …nor its scroll / cursor position
+        await this._leavePage();
         const content = await readFile(handle);
 
         // If no columnsData was supplied, try the notebook session
@@ -1023,19 +1105,6 @@ const App = {
             nb.session = JSON.parse(text);
         } catch { nb.session = {}; }
 
-        const s = nb.session;
-        if (s.sidebarWidth)      this.sidebarWidth      = s.sidebarWidth;
-        if (s.pageListWidth)     this.pageListWidth      = s.pageListWidth;
-        if (s.rightSidebarWidth) this.rightSidebarWidth  = s.rightSidebarWidth;
-        const vis = s.rightVisible ?? s.outlineVisible;   // older sessions called it outlineVisible
-        if (vis !== undefined) this.rightVisible = vis;
-        if (s.rightView === 'outline' || s.rightView === 'backlinks') this.rightView = s.rightView;
-
-        // Typography is per-notebook; fall back to defaults for any role not stored.
-        this.typography = Object.fromEntries(Object.entries(TYPOGRAPHY_DEFAULTS)
-            .map(([role, defaults]) => [role, { ...defaults, ...(s.typography?.[role] || {}) }]));
-        this._applyTypography();
-        this._applyWidths();
         await this._loadLinkIndex(nb);   // the wikilink index rides along with the session
     },
 
@@ -1045,16 +1114,15 @@ const App = {
 
         this._snapshotPage();   // current page's editor state into pageStates
 
+        // Tabs belong to the active notebook, the open page to the notebook that owns it. A Drawer file
+        // or another notebook's page is never recorded here: the stored value stays.
+        const tabs = this.activeNotebookId === notebookId ? this : nb.session || {};
+        const page = this._pageNotebookId  === notebookId ? this : nb.session || {};
+
         const session = {
-            activeSection:    this.activeSection,
-            activeSubsection: this.activeSubsection,
-            activePage:       this.activePage,
-            sidebarWidth:     this.sidebarWidth,
-            pageListWidth:    this.pageListWidth,
-            rightSidebarWidth:this.rightSidebarWidth,
-            rightVisible:     this.rightVisible,
-            rightView:        this.rightView,
-            typography:       this.typography,
+            activeSection:    tabs.activeSection,
+            activeSubsection: tabs.activeSubsection,
+            activePage:       page.activePage,
             sectionLastPage:  nb.session?.sectionLastPage  || {},
             sectionLastSubsection: nb.session?.sectionLastSubsection || {},
             pageStates:       nb.session?.pageStates       || {},
@@ -1690,6 +1758,11 @@ const App = {
     // ─────────────────────────────────────────────────────────────────────────
 
     async handleLinkClick({ href, isWiki, isProto }) {
+        if (!isProto && !isWiki && href.startsWith('cento://')) {   // our own links open in place
+            const view = new URL(href).searchParams.get('view');
+            if (view) await this.handleLinkClick({ href: view, isProto: true });
+            return;
+        }
         if (isProto) {
             const parts  = href.split('/');
             const nb     = this.notebooks.find(n => n.name === parts[0]);
@@ -1757,7 +1830,7 @@ const App = {
     // Context menu
     // ─────────────────────────────────────────────────────────────────────────
 
-    _showContextMenu(e, ctx) {
+_showContextMenu(e, ctx) {
         e.preventDefault();
         const menu = $('context-menu');
         menu.querySelectorAll('.ctx-editor-item, .ctx-sep').forEach(el => el.remove());
@@ -1765,6 +1838,7 @@ const App = {
         const showMove = on => { const m = $('ctx-move'); if (m) m.style.display = on ? '' : 'none'; };
         $('ctx-add-subsection').style.display = ctx.kind === 'tab' && ctx.tab.level === 'section' ? '' : 'none';
         $('ctx-pin').style.display = ctx.kind === 'node' ? '' : 'none';
+        
         if (ctx.kind === 'node') {
             this._ctxNode = ctx.node;
             this._ctxTab  = null;
@@ -1791,24 +1865,42 @@ const App = {
                 ? (window.getSelection()?.toString().length ?? 0) > 0
                 : (editorEl?.getActiveCm()?.getSelection().length ?? 0) > 0;
 
-            const items = isPreview
-                ? [{ action: 'cento-link', label: 'Get Cento link', needsSel: false },
-                   { sep: true },
-                   { action: 'copy', label: 'Copy', needsSel: true }]
-                : [{ action: 'cento-link', label: 'Get Cento link', needsSel: false },
-                   { sep: true },
-                   { action: 'copy',       label: 'Copy',        needsSel: true  },
-                   { action: 'cut',        label: 'Cut',         needsSel: true  },
-                   { action: 'paste',      label: 'Paste',       needsSel: false },
-                   { sep: true },
-                   { action: 'bold',       label: 'Bold',        needsSel: true  },
-                   { action: 'italic',     label: 'Italic',      needsSel: true  },
-                   { action: 'highlight',  label: 'Highlight',   needsSel: true  },
-                   { action: 'superscript',label: 'Superscript', needsSel: true  },
-                   { action: 'subscript',  label: 'Subscript',   needsSel: true  },
-                   { sep: true },
-                   { action: 'blockquote', label: 'Block Quote', needsSel: true  },
-                   { action: 'codeblock',  label: 'Code Block',  needsSel: true  }];
+            // Check if the right-click target is an <a> element or within one
+            const targetEl = e.target?.closest ? e.target.closest('a') : null;
+            const isHyperlink = isPreview && targetEl && targetEl.href;
+            
+            // Cache the URL on the instance if it's a hyperlink so we can use it during action handling
+            this._ctxHyperlinkUrl = isHyperlink ? targetEl.href : null;
+
+            let items = [];
+            if (isPreview) {
+                if (isHyperlink) {
+                    items.push({ action: 'copy-link-address', label: 'Copy Link Address', needsSel: false });
+                    items.push({ sep: true });
+                }
+                items.push(
+                    { action: 'cento-link', label: 'Get Cento link', needsSel: false },
+                    { sep: true },
+                    { action: 'copy', label: 'Copy', needsSel: true }
+                );
+            } else {
+                items = [
+                    { action: 'cento-link', label: 'Get Cento link', needsSel: false },
+                    { sep: true },
+                    { action: 'copy',        label: 'Copy',        needsSel: true  },
+                    { action: 'cut',         label: 'Cut',         needsSel: true  },
+                    { action: 'paste',       label: 'Paste',       needsSel: false },
+                    { sep: true },
+                    { action: 'bold',        label: 'Bold',        needsSel: true  },
+                    { action: 'italic',      label: 'Italic',      needsSel: true  },
+                    { action: 'highlight',   label: 'Highlight',   needsSel: true  },
+                    { action: 'superscript', label: 'Superscript', needsSel: true  },
+                    { action: 'subscript',   label: 'Subscript',   needsSel: true  },
+                    { sep: true },
+                    { action: 'blockquote',  label: 'Block Quote', needsSel: true  },
+                    { action: 'codeblock',   label: 'Code Block',  needsSel: true  }
+                ];
+            }
 
             items.forEach(item => {
                 if (item.sep) {
@@ -1835,8 +1927,8 @@ const App = {
         // or a regular MouseEvent that has them directly.
         const mx = e.clientX ?? e.detail?.x ?? 0;
         const my = e.clientY ?? e.detail?.y ?? 0;
-        menu.style.left = Math.min(mx, window.innerWidth  - mw - 8) + 'px';
-        menu.style.top  = Math.min(my, window.innerHeight - mh - 8) + 'px';
+        menu.style.left = Math.min(mx, window.innerWidth  - mw - 8) + 'px';
+        menu.style.top  = Math.min(my, window.innerHeight - mh - 8) + 'px';
     },
 
     _hideContextMenu() {
@@ -1853,14 +1945,23 @@ const App = {
         const nb = this.activeNotebook;
         const getClink = () => {
             if (!nb || !this.activePage) return;
-            const link = `web+cento://link?view=${nb.name}/${this.activePage.replace(/\.md$/, '')}`;
+            const view = `${nb.name}/${this.activePage.replace(/\.md$/, '')}`;
+            const link = NodeFS.on
+                ? `cento://link?view=${encodeURIComponent(view).replace(/%2F/g, '/')}`
+                : `web+cento://link?view=${view}`;
             navigator.clipboard.writeText(link).catch(() => {});
             this.toast('Cento link copied.');
+        };
+        const getHypLink = () => {
+            navigator.clipboard.writeText(this._ctxHyperlinkUrl).catch(() => {});
+            this.toast('Link URL copied.');
+            this._ctxHyperlinkUrl = null;
         };
 
         if (this.editorMode === 'preview') {
             if (action === 'copy') { const sel = window.getSelection()?.toString(); if (sel) copyText(sel); }
             if (action === 'cento-link') getClink();
+            if (action === 'copy-link-address' && this._ctxHyperlinkUrl ) getHypLink();
             return;
         }
 
@@ -1906,7 +2007,9 @@ const App = {
     },
 
     async _openDrawerFile(handle, path, title) {
+        await this._leavePage();   // before reading: this may save the very file being opened
         const content = await readFile(handle);
+        this._pageNotebookId  = null;   // no notebook owns a Drawer file
         this.activePage       = path;
         this.activePageHandle = handle;
         this.activePageDirty  = false;
@@ -2063,7 +2166,7 @@ const App = {
         this._applyWidths();
         this._renderRightPanel();
         this._renderToolbar();
-        this.scheduleNotebookSessionSave(this.activeNotebookId);
+        this.saveSettings();
     },
 
     /** Show the chosen view's panel and (if the sidebar is open) draw it. */
@@ -2310,14 +2413,13 @@ const App = {
         this.activeTheme = theme;
         document.documentElement.setAttribute('data-theme', theme);
         this._renderThemeButton();
-        // Persist asynchronously — fire and forget; the toggle feels instant.
-        dbSetTheme(theme).catch(e => console.warn('Cento: could not save theme', e));
     },
 
     /** Flip between the two themes. */
     toggleTheme() {
         const next = this.activeTheme === 'dark' ? 'cream' : 'dark';
         this.applyTheme(next);
+        this.saveSettings();
     },
 
     /** Update the theme button's icon + tooltip to reflect the current theme.
@@ -2434,7 +2536,7 @@ const App = {
         $('btn-settings-apply').addEventListener('click', () => {
             this.typography = this._settingsDraft;
             this._applyTypography();
-            this.scheduleNotebookSessionSave(this.activeNotebookId);
+            this.saveSettings();
             closeDialog();
         });
     },
@@ -2462,7 +2564,7 @@ const App = {
                 handleEl.classList.remove('dragging');
                 document.removeEventListener('mousemove', onMove);
                 document.removeEventListener('mouseup', onUp);
-                this.scheduleNotebookSessionSave(this.activeNotebookId);
+                this.saveSettings();
             };
             document.addEventListener('mousemove', onMove);
             document.addEventListener('mouseup', onUp);
@@ -2612,7 +2714,8 @@ const App = {
      *  into a notebook: a single unfiled page, "page-1", plus its .cento-notebook.json. */
     async newNotebook() {
         try {
-            const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+            const handle = await this._pickFolder('New Notebook');
+            if (!handle) return;
 
             for await (const _entry of handle.entries()) {
                 this.toast(`"${handle.name}" isn't empty. To use an existing folder as a notebook, choose Open Notebook instead.`, 6000);
@@ -2627,10 +2730,10 @@ const App = {
             const pageFh   = await handle.getFileHandle(pageName, { create: true });
             await writeFile(pageFh, '');
 
-            const id = await dbAddNotebook(handle.name, handle);
-            await this._mountNotebookRecord({ id, name: handle.name, handle });
-            await this.switchToNotebook(id);        // no saved page yet, so this only selects the "Unfiled" tab...
-            await this.openPage(pageName, pageFh);  // ...and we open page-1 ourselves
+            const rec = handle.path ? { name: handle.name, path: handle.path } : { name: handle.name, handle };
+            const id = await Store.saveNotebook(rec);
+            await this._mountNotebookRecord({ ...rec, id });
+            await this.switchToNotebook(id);        // no saved page yet, so this opens page-1
             await this.saveNotebookSession(id);     // write .cento-notebook.json now rather than after the debounce
         } catch (e) {
             if (e.name !== 'AbortError') this.toast('Could not create notebook: ' + e.message);
@@ -2644,7 +2747,7 @@ const App = {
     /** Write out unsaved edits first, so they can't be lost or land on a stale file handle. */
     async _flushActivePage() {
         clearTimeout(this._saveTimer);
-        if (this.activePageDirty && this.activePageHandle && !this.activeIsDrawer) await this.saveActivePage();
+        if (this.activePageDirty && this.activePageHandle) await this.saveActivePage();
     },
 
     /** Rewrite every saved reference to paths under oldPrefix so they point under newPrefix:
@@ -2695,7 +2798,7 @@ const App = {
 
     /** Remove history entries for pages under pathPrefix (they no longer exist). */
     _dropHistory(nb, pathPrefix) {
-        const gone = h => h.notebookId === nb.id && (h.pagePath === pathPrefix || h.pagePath.startsWith(pathPrefix + '/'));
+        const gone = h => h.notebookId === nb.id && (!pathPrefix || h.pagePath === pathPrefix || h.pagePath.startsWith(pathPrefix + '/'));
         let idx = this._navIndex;
         const kept = [];
         this._navHistory.forEach((h, i) => { if (gone(h)) { if (i <= this._navIndex) idx--; } else kept.push(h); });
@@ -2861,10 +2964,97 @@ const App = {
         $('btn-move-cancel')?.addEventListener('click', close);
         dialog.addEventListener('click', e => { if (e.target === dialog) close(); });
         $('btn-move-confirm')?.addEventListener('click', () => {
-            const node = this._moveNode, dest = this._moveDest;
-            close();
-            if (node && dest) this.movePage(node, dest);
+            dialog.close('ok');
         });
+    },
+
+    /** Show the shared tree dialog; resolves true if confirmed. */
+    _showTreeDialog(title, confirmLabel, hint, askName) {
+        const dialog = $('move-dialog');
+        dialog.querySelector('.settings-title').textContent = title;
+        $('move-page-name').textContent = hint;
+        $('btn-move-confirm').textContent = confirmLabel;
+        $('btn-move-confirm').disabled = true;
+        $('tree-new-name').value = '';
+        $('tree-new-name').hidden = !askName;
+        $('move-tree').innerHTML = '';
+        dialog.returnValue = '';
+        dialog.showModal();
+        return new Promise(res => dialog.addEventListener('close', () => res(dialog.returnValue === 'ok'), { once: true }));
+    },
+
+    /** One selectable row of the tree, used by Move and by the folder browser. */
+    _treeRow(name, depth, { collapsible = false, why = '', onSelect, onToggle } = {}) {
+        const row = document.createElement('div');
+        row.className = 'move-row';
+        row.style.paddingLeft = (10 + depth * 18) + 'px';
+        const chev = document.createElement('span');
+        chev.className = 'move-chev' + (collapsible ? '' : ' leaf');
+        const label = document.createElement('span');
+        label.className = 'move-label';
+        label.textContent = name;
+        row.append(chev, label);
+        if (why) {
+            row.classList.add('move-disabled');
+            row.title = why;
+        } else {
+            row.addEventListener('click', () => {
+                $('move-tree').querySelectorAll('.move-row.selected').forEach(r => r.classList.remove('selected'));
+                row.classList.add('selected');
+                $('btn-move-confirm').disabled = false;
+                onSelect();
+            });
+        }
+        if (collapsible) chev.addEventListener('click', e => {
+            e.stopPropagation();
+            row.parentElement.classList.toggle('collapsed');
+            onToggle?.();
+        });
+        return row;
+    },
+
+    /** Node mode's folder picker. Subfolders load when first expanded. → folder handle or null */
+    async _openFolderDialog(title) {
+        let chosen = null;
+        const opening = title === 'Open Notebook';   // Open takes a pasted path; New takes a folder name
+        const done = this._showTreeDialog(title, 'Select', opening
+            ? 'Choose a folder, or paste its full path below.'
+            : 'Choose a folder, or name a new one to create inside it.', true);
+        const input = $('tree-new-name'), confirm = $('btn-move-confirm');
+        input.placeholder = opening ? 'Full folder path' : 'New folder name (optional)';
+        input.oninput = opening ? () => { confirm.disabled = !(input.value.trim() || chosen); } : null;
+        input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); confirm.click(); } };
+        const fill = async (box, dir, depth) => {
+            let list = [];
+            try { list = await (await NodeFS.call('browse', { p: dir })).json(); }
+            catch { this.toast('That folder can\u2019t be read.'); }
+            for (const f of list) {
+                const group = document.createElement('div');
+                const kids  = document.createElement('div');
+                group.className = 'move-group collapsed';
+                kids.className  = 'move-children';
+                let loaded = false;
+                group.append(this._treeRow(f.name, depth, {
+                    collapsible: true,
+                    onSelect: () => { chosen = f.path; if (opening) input.value = ''; },   // last choice wins
+                    onToggle: () => { if (!loaded) { loaded = true; fill(kids, f.path, depth + 1); } },
+                }), kids);
+                box.appendChild(group);
+            }
+        };
+        fill($('move-tree'), '', 0);
+        if (!await done) return null;
+        const text   = input.value.trim().replace(/^"(.*)"$/, '$1');   // Explorer's "Copy as path" adds quotes
+        const folder = opening && text ? text : chosen;
+        const name   = opening ? '' : text;
+        if (!folder) return null;
+        try {
+            const { path } = await (await NodeFS.call('add', { p: folder, ...(name && { name }) })).json();
+            return NodeFS.dir(path);
+        } catch {
+            this.toast('Couldn\u2019t open that folder. Check the full path.');
+            return null;
+        }
     },
 
     /** Show the destination tree: Unfiled, then each section with its sub-sections. */
@@ -2872,42 +3062,16 @@ const App = {
         const nb     = this.activeNotebook;
         const dialog = $('move-dialog');
         if (!nb || !node?.handle || !dialog) return;
-        const tree    = $('move-tree');
-        const confirm = $('btn-move-confirm');
-
+        const tree = $('move-tree');
         const here = parentPath(node.path);
+        let target = null;
+        const done = this._showTreeDialog('Move to Section', 'Move', `Move \u201C${node.title}\u201D to:`, false);
 
-        this._moveNode = node; this._moveDest = null; confirm.disabled = true;
-        $('move-page-name').textContent = `Move \u201C${node.title}\u201D to:`;
-        tree.innerHTML = '';
-
-        const makeRow = (dest, depth, collapsible) => {
-            const row = document.createElement('div');
-            row.className = 'move-row';
-            row.style.paddingLeft = (10 + depth * 18) + 'px';
-            const chev = document.createElement('span');
-            chev.className = 'move-chev' + (collapsible ? '' : ' leaf');
-            const label = document.createElement('span');
-            label.className = 'move-label';
-            label.textContent = dest.name;
-            row.append(chev, label);
-
-            let why = '';
-            if (dest.path === here) why = 'The page is already here';
-            if (why) {
-                row.classList.add('move-disabled');
-                row.title = why;
-            } else {
-                row.addEventListener('click', () => {
-                    tree.querySelectorAll('.move-row.selected').forEach(r => r.classList.remove('selected'));
-                    row.classList.add('selected');
-                    this._moveDest = dest;
-                    confirm.disabled = false;
-                });
-            }
-            if (collapsible) chev.addEventListener('click', e => { e.stopPropagation(); row.parentElement.classList.toggle('collapsed'); });
-            return row;
-        };
+        const makeRow = (dest, depth, collapsible) => this._treeRow(dest.name, depth, {
+            collapsible,
+            why: dest.path === here ? 'The page is already here' : '',
+            onSelect: () => { target = dest; },
+        });
 
         tree.appendChild(makeRow({ name: 'Unfiled', label: 'Unfiled', path: '', handle: nb.handle, section: 'Unfiled', sub: null }, 0, false));
         for (const sec of nb.sections) {
@@ -2924,7 +3088,7 @@ const App = {
             }
             tree.appendChild(group);
         }
-        dialog.showModal();
+        if (await done && target) this.movePage(node, target);
     },
 
     async movePage(node, dest) {
